@@ -8,6 +8,22 @@ The versioned image was inspected as static build data:974 archive entries, no p
 
 ## Guest networking source
 
+The hosted registered worker can use PostgreSQL while keeping the existing
+wire protocol, kernel firewall and socket custody. `serve-viewer-wire.py
+serve-postgres DATABASE USER` selects the accounting login. The viewer takes
+a separate `PostgresPermissions` reader. Give those logins only the functions
+granted by [the migration](server/guest_service/migrations/001_registered_usage.psql).
+Use database- and role-specific Unix peer mappings. The client checks the
+PostgreSQL server's operating-system identity and accepts no password challenge.
+
+The migration retains explicit policy decisions, the shared service window,
+each immutable account's window and fractional tokens, and the separate
+reservation and start records. Use
+`usage_migration.migrate_registered_snapshot` with the migration role against
+copies made after draining the legacy worker and freezing permission writes.
+It refuses to overwrite a seeded target. The existing standalone SQLite
+fixtures still use the original entry point.
+
 The separately extracted guest backend is now organized under `server/guest_service/`, with quota and policy fixtures under `tests/legacy-guest-service/`. The former browser client is preserved under `legacy/` pending a public-interface port. Python authorization uses Accounts' public JOSE interface. Read `server/README.md` before testing: native operator input manifests and privileged kernel tests remain unqualified and must not be mistaken for a ready deployment. This update does not enable Linux or networking in the desktop.
 
 ## Prepare the optional browser guest

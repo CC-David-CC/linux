@@ -39,22 +39,22 @@ class ViewerWire(GuestCoordinator):
 
 
 class ViewerNetwork:
-    def __init__(self, origin, policy_path, secret):
+    def __init__(self, origin, policy_path, secret, *, permissions=None):
         self.origin = origin
         self.path = Path(policy_path)
-        self.permissions = Permissions(self.path.with_name('permissions.sqlite'))
+        self.permissions = permissions if permissions is not None else Permissions(self.path.with_name('permissions.sqlite'))
         self.secret = secret
         self.wire = None
 
     @classmethod
-    def installed(cls, origin, policy_path):
+    def installed(cls, origin, policy_path, *, permissions=None):
         folder = Path(os.environ['CREDENTIALS_DIRECTORY'])
         if not folder.is_absolute():
             raise ValueError('Expected the service credential directory')
         secret = (folder / 'webos-registered-wire').read_text('ascii')
         if not re.fullmatch(r'[A-Za-z0-9_-]{43,128}', secret):
             raise ValueError('Invalid installed guest wire credential')
-        return cls(origin, policy_path, secret)
+        return cls(origin, policy_path, secret, permissions=permissions)
 
     def profile(self):
         try:

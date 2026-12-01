@@ -1,0 +1,340 @@
+BEGIN;
+
+CREATE SCHEMA webos_guest_network;
+CREATE DOMAIN webos_guest_network.role_name AS text CHECK (VALUE IN ('registered', 'anonymous'));
+CREATE DOMAIN webos_guest_network.registered_subject AS text
+    CHECK (VALUE ~ '^user:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$');
+CREATE DOMAIN webos_guest_network.wire_id AS text CHECK (VALUE ~ '^[A-Za-z0-9_-]{43}$');
+CREATE DOMAIN webos_guest_network.clock_value AS double precision CHECK (VALUE >= 0 AND VALUE < 'Infinity');
+
+CREATE TABLE webos_guest_network.service_limit (
+    role webos_guest_network.role_name PRIMARY KEY,
+    window_seconds integer NOT NULL CHECK (window_seconds BETWEEN 60 AND 86400),
+    service_bytes integer NOT NULL CHECK (service_bytes BETWEEN 1 AND 268435456)
+);
+
+CREATE TABLE webos_guest_network.role_allowance (
+    role webos_guest_network.role_name PRIMARY KEY REFERENCES webos_guest_network.service_limit,
+    enabled boolean NOT NULL,
+    window_bytes integer NOT NULL CHECK (window_bytes BETWEEN 1 AND 268435456),
+    bytes_per_second integer NOT NULL CHECK (bytes_per_second BETWEEN 1 AND 262144),
+    packets_per_second integer NOT NULL CHECK (packets_per_second BETWEEN 1 AND 200),
+    concurrent integer NOT NULL CHECK (concurrent BETWEEN 1 AND 4),
+    starts_per_minute integer NOT NULL CHECK (starts_per_minute BETWEEN 1 AND 20)
+);
+
+CREATE TABLE webos_guest_network.account_override (
+    subject webos_guest_network.registered_subject PRIMARY KEY REFERENCES webos_identity.subject(subject),
+    enabled boolean NOT NULL,
+    window_bytes integer NOT NULL CHECK (window_bytes BETWEEN 1 AND 268435456),
+    bytes_per_second integer NOT NULL CHECK (bytes_per_second BETWEEN 1 AND 262144),
+    packets_per_second integer NOT NULL CHECK (packets_per_second BETWEEN 1 AND 200),
+    concurrent integer NOT NULL CHECK (concurrent BETWEEN 1 AND 4),
+    starts_per_minute integer NOT NULL CHECK (starts_per_minute BETWEEN 1 AND 20)
+);
+
+CREATE TABLE webos_guest_network.service_clock (
+    role webos_guest_network.role_name PRIMARY KEY REFERENCES webos_guest_network.service_limit,
+    high_water webos_guest_network.clock_value NOT NULL
+);
+
+CREATE TABLE webos_guest_network.service_window (
+    role webos_guest_network.role_name PRIMARY KEY REFERENCES webos_guest_network.service_clock,
+    window_number bigint NOT NULL CHECK (window_number >= 0),
+    used_bytes bigint NOT NULL CHECK (used_bytes >= 0),
+    packets bigint NOT NULL CHECK (packets >= 0),
+    updated webos_guest_network.clock_value NOT NULL
+);
+
+CREATE TABLE webos_guest_network.account_window (
+    subject webos_guest_network.registered_subject PRIMARY KEY REFERENCES webos_identity.subject(subject),
+    window_number bigint NOT NULL CHECK (window_number >= 0),
+    used_bytes bigint NOT NULL CHECK (used_bytes >= 0),
+    packets bigint NOT NULL CHECK (packets >= 0)
+);
+
+CREATE TABLE webos_guest_network.account_speed (
+    subject webos_guest_network.registered_subject PRIMARY KEY REFERENCES webos_guest_network.account_window,
+    updated webos_guest_network.clock_value NOT NULL,
+    byte_tokens webos_guest_network.clock_value NOT NULL CHECK (byte_tokens <= 262144),
+    packet_tokens webos_guest_network.clock_value NOT NULL CHECK (packet_tokens <= 200)
+);
+
+CREATE TABLE webos_guest_network.reservation (
+    wire webos_guest_network.wire_id PRIMARY KEY,
+    subject webos_guest_network.registered_subject NOT NULL REFERENCES webos_identity.subject(subject),
+    deadline webos_guest_network.clock_value NOT NULL
+);
+CREATE INDEX guest_reservation_subject ON webos_guest_network.reservation(subject);
+CREATE INDEX guest_reservation_deadline ON webos_guest_network.reservation(deadline);
+
+CREATE TABLE webos_guest_network.recent_start (
+    wire webos_guest_network.wire_id PRIMARY KEY,
+    subject webos_guest_network.registered_subject NOT NULL REFERENCES webos_identity.subject(subject),
+    started webos_guest_network.clock_value NOT NULL
+);
+CREATE INDEX guest_start_subject ON webos_guest_network.recent_start(subject);
+CREATE INDEX guest_start_time ON webos_guest_network.recent_start(started);
+
+ALTER TABLE webos_guest_network.service_limit ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_guest_network.role_allowance ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_guest_network.account_override ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_guest_network.service_clock ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_guest_network.service_window ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_guest_network.account_window ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_guest_network.account_speed ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_guest_network.reservation ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_guest_network.recent_start ENABLE ROW LEVEL SECURITY;
+
+CREATE TYPE webos_guest_network.allowance AS (
+    enabled boolean,
+    window_bytes integer,
+    bytes_per_second integer,
+    packets_per_second integer,
+    concurrent integer,
+    starts_per_minute integer,
+    window_seconds integer,
+    service_bytes integer
+);
+
+CREATE FUNCTION webos_guest_network.effective_policy(who text)
+RETURNS SETOF webos_guest_network.allowance
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce(o.enabled, a.enabled),
+           coalesce(o.window_bytes, a.window_bytes),
+           coalesce(o.bytes_per_second, a.bytes_per_second),
+           coalesce(o.packets_per_second, a.packets_per_second),
+           coalesce(o.concurrent, a.concurrent),
+           coalesce(o.starts_per_minute, a.starts_per_minute),
+           l.window_seconds, l.service_bytes
+    FROM webos_guest_network.service_limit l
+    JOIN webos_guest_network.role_allowance a USING (role)
+    JOIN webos_guest_network.service_clock c USING (role)
+    LEFT JOIN webos_guest_network.account_override o ON o.subject = who
+    WHERE l.role = 'registered' AND (who IS NULL OR (
+        who ~ '^user:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' AND
+        EXISTS (SELECT FROM webos_identity.subject s WHERE s.subject = who)
+    ));
+$$;
+
+CREATE FUNCTION webos_guest_network.registered_policy(who text)
+RETURNS SETOF webos_guest_network.allowance
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT * FROM webos_guest_network.effective_policy(who) WHERE who IS NOT NULL AND enabled;
+$$;
+
+CREATE FUNCTION webos_guest_network.worker_ready() RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT EXISTS(SELECT FROM webos_guest_network.effective_policy(NULL));
+$$;
+
+CREATE FUNCTION webos_guest_network.tick() RETURNS double precision
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE accounted_at double precision;
+BEGIN
+    SELECT high_water INTO accounted_at FROM webos_guest_network.service_clock
+    WHERE role = 'registered' FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Registered network accounting is unavailable' USING ERRCODE='WGN01';
+    END IF;
+    accounted_at := greatest(accounted_at, extract(epoch FROM clock_timestamp())::double precision);
+    UPDATE webos_guest_network.service_clock SET high_water = accounted_at WHERE role = 'registered';
+    DELETE FROM webos_guest_network.reservation WHERE deadline <= accounted_at;
+    DELETE FROM webos_guest_network.recent_start WHERE started <= accounted_at - 60;
+    RETURN accounted_at;
+END;
+$$;
+
+CREATE FUNCTION webos_guest_network.require_allowance(who text)
+RETURNS webos_guest_network.allowance
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE limits webos_guest_network.allowance;
+BEGIN
+    SELECT * INTO limits FROM webos_guest_network.effective_policy(who);
+    IF limits.enabled IS DISTINCT FROM true THEN
+        RAISE EXCEPTION 'Network access is disabled for this account' USING ERRCODE='WGN01';
+    END IF;
+    RETURN limits;
+END;
+$$;
+
+CREATE FUNCTION webos_guest_network.record_service(
+    accounted_at double precision, current_window bigint, cap integer, size integer
+) RETURNS void
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE current_usage webos_guest_network.service_window;
+DECLARE next_bytes bigint;
+DECLARE next_packets bigint;
+BEGIN
+    SELECT * INTO current_usage FROM webos_guest_network.service_window WHERE role = 'registered';
+    next_bytes := size;
+    next_packets := (size > 0)::integer;
+    IF current_usage.window_number = current_window THEN
+        next_bytes := next_bytes + current_usage.used_bytes;
+        next_packets := next_packets + current_usage.packets;
+    END IF;
+    IF next_bytes > cap THEN
+        RAISE EXCEPTION 'Durable network service allowance reached' USING ERRCODE='WGN01';
+    END IF;
+    INSERT INTO webos_guest_network.service_window
+    VALUES ('registered', current_window, next_bytes, next_packets, accounted_at)
+    ON CONFLICT (role) DO UPDATE SET window_number = excluded.window_number, used_bytes = excluded.used_bytes,
+        packets = excluded.packets, updated = excluded.updated;
+END;
+$$;
+
+CREATE FUNCTION webos_guest_network.record_account(
+    who text, accounted_at double precision, limits webos_guest_network.allowance, size integer
+) RETURNS void
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE current_usage webos_guest_network.account_window;
+DECLARE speed webos_guest_network.account_speed;
+DECLARE current_window bigint := floor(accounted_at / limits.window_seconds)::bigint;
+DECLARE next_bytes bigint := size;
+DECLARE next_packets bigint := (size > 0)::integer;
+DECLARE remaining_bytes double precision := limits.bytes_per_second;
+DECLARE remaining_packets double precision := limits.packets_per_second;
+DECLARE elapsed double precision;
+BEGIN
+    SELECT * INTO current_usage FROM webos_guest_network.account_window WHERE subject = who;
+    IF current_usage.window_number = current_window THEN
+        next_bytes := next_bytes + current_usage.used_bytes;
+        next_packets := next_packets + current_usage.packets;
+    END IF;
+    IF next_bytes > limits.window_bytes THEN
+        RAISE EXCEPTION 'Durable network byte allowance reached' USING ERRCODE='WGN01';
+    END IF;
+    SELECT * INTO speed FROM webos_guest_network.account_speed WHERE subject = who;
+    IF FOUND THEN
+        elapsed := greatest(0, accounted_at - speed.updated);
+        remaining_bytes := least(remaining_bytes, speed.byte_tokens + elapsed * limits.bytes_per_second);
+        remaining_packets := least(remaining_packets, speed.packet_tokens + elapsed * limits.packets_per_second);
+    END IF;
+    IF size > 0 AND (remaining_bytes < size OR remaining_packets < 1) THEN
+        RAISE EXCEPTION 'Account network speed allowance reached' USING ERRCODE='WGN01';
+    END IF;
+    PERFORM webos_guest_network.record_service(accounted_at, current_window, limits.service_bytes, size);
+    INSERT INTO webos_guest_network.account_window VALUES (who, current_window, next_bytes, next_packets)
+    ON CONFLICT (subject) DO UPDATE SET window_number = excluded.window_number, used_bytes = excluded.used_bytes,
+        packets = excluded.packets;
+    INSERT INTO webos_guest_network.account_speed
+    VALUES (who, accounted_at, remaining_bytes - size, remaining_packets - (size > 0)::integer)
+    ON CONFLICT (subject) DO UPDATE SET updated = excluded.updated, byte_tokens = excluded.byte_tokens,
+        packet_tokens = excluded.packet_tokens;
+END;
+$$;
+
+CREATE FUNCTION webos_guest_network.ensure_deadline(deadline double precision, accounted_at double precision)
+RETURNS void LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+BEGIN
+    IF deadline IS NULL OR deadline <= accounted_at OR deadline > accounted_at + 31 THEN
+        RAISE EXCEPTION 'Bounded network reservation deadline required' USING ERRCODE='WGN01';
+    END IF;
+END;
+$$;
+
+CREATE FUNCTION webos_guest_network.reserve(wire_id text, who text, deadline double precision)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE accounted_at double precision := webos_guest_network.tick();
+DECLARE limits webos_guest_network.allowance;
+BEGIN
+    IF who IS NULL THEN
+        RAISE EXCEPTION 'Canonical registered network account required' USING ERRCODE='WGN01';
+    END IF;
+    PERFORM webos_guest_network.ensure_deadline(deadline, accounted_at);
+    limits := webos_guest_network.require_allowance(who);
+    IF (SELECT count(*) FROM webos_guest_network.reservation WHERE subject = who) >= limits.concurrent THEN
+        RAISE EXCEPTION 'Account network connection allowance reached' USING ERRCODE='WGN01';
+    END IF;
+    IF (SELECT count(*) FROM webos_guest_network.recent_start WHERE subject = who) >= limits.starts_per_minute THEN
+        RAISE EXCEPTION 'Account network start allowance reached' USING ERRCODE='WGN01';
+    END IF;
+    PERFORM webos_guest_network.record_account(who, accounted_at, limits, 0);
+    INSERT INTO webos_guest_network.reservation VALUES (wire_id, who, deadline);
+    INSERT INTO webos_guest_network.recent_start VALUES (wire_id, who, accounted_at);
+END;
+$$;
+
+CREATE FUNCTION webos_guest_network.active_subject(wire_id text) RETURNS text
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE who text;
+BEGIN
+    SELECT subject INTO who FROM webos_guest_network.reservation WHERE wire = wire_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Network reservation expired' USING ERRCODE='WGN01';
+    END IF;
+    RETURN who;
+END;
+$$;
+
+CREATE FUNCTION webos_guest_network.renew(wire_id text, next_deadline double precision)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE accounted_at double precision := webos_guest_network.tick();
+BEGIN
+    PERFORM webos_guest_network.ensure_deadline(next_deadline, accounted_at);
+    PERFORM webos_guest_network.require_allowance(webos_guest_network.active_subject(wire_id));
+    UPDATE webos_guest_network.reservation SET deadline = next_deadline WHERE wire = wire_id;
+END;
+$$;
+
+CREATE FUNCTION webos_guest_network.release(wire_id text) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    PERFORM webos_guest_network.tick();
+    DELETE FROM webos_guest_network.reservation WHERE wire = wire_id;
+END;
+$$;
+
+CREATE FUNCTION webos_guest_network.charge(wire_id text, size integer) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE accounted_at double precision := webos_guest_network.tick();
+DECLARE who text;
+DECLARE limits webos_guest_network.allowance;
+BEGIN
+    IF size IS NULL OR size NOT BETWEEN 1 AND 16384 THEN
+        RAISE EXCEPTION 'Bounded network accounting size required' USING ERRCODE='WGN01';
+    END IF;
+    who := webos_guest_network.active_subject(wire_id);
+    limits := webos_guest_network.require_allowance(who);
+    PERFORM webos_guest_network.record_account(who, accounted_at, limits, size);
+END;
+$$;
+
+CREATE FUNCTION webos_guest_network.charge_unattributed(size integer) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE accounted_at double precision := webos_guest_network.tick();
+DECLARE limits webos_guest_network.allowance;
+BEGIN
+    IF size IS NULL OR size NOT BETWEEN 1 AND 16384 THEN
+        RAISE EXCEPTION 'Bounded network accounting size required' USING ERRCODE='WGN01';
+    END IF;
+    limits := webos_guest_network.require_allowance(NULL);
+    PERFORM webos_guest_network.record_service(accounted_at,
+        floor(accounted_at / limits.window_seconds)::bigint, limits.service_bytes, size);
+END;
+$$;
+
+CREATE FUNCTION webos_guest_network.set_registered_override(who text, decision boolean,
+    bytes integer, byte_rate integer, packets integer, connections integer, starts integer)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    PERFORM webos_guest_network.tick();
+    INSERT INTO webos_guest_network.account_override
+    VALUES (who, decision, bytes, byte_rate, packets, connections, starts)
+    ON CONFLICT (subject) DO UPDATE SET enabled = excluded.enabled, window_bytes = excluded.window_bytes,
+        bytes_per_second = excluded.bytes_per_second, packets_per_second = excluded.packets_per_second,
+        concurrent = excluded.concurrent, starts_per_minute = excluded.starts_per_minute;
+END;
+$$;
+
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA webos_guest_network FROM PUBLIC;
+GRANT USAGE ON SCHEMA webos_guest_network TO :"reader_role", :"worker_role", :"operator_role";
+GRANT EXECUTE ON FUNCTION webos_guest_network.registered_policy(text) TO :"reader_role";
+GRANT EXECUTE ON FUNCTION webos_guest_network.worker_ready(), webos_guest_network.reserve(text,text,double precision),
+    webos_guest_network.renew(text,double precision), webos_guest_network.release(text),
+    webos_guest_network.charge(text,integer), webos_guest_network.charge_unattributed(integer)
+    TO :"worker_role";
+GRANT EXECUTE ON FUNCTION webos_guest_network.set_registered_override(text,boolean,integer,integer,integer,integer,integer)
+    TO :"operator_role";
+
+COMMIT;

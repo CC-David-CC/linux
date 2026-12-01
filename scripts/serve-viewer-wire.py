@@ -75,7 +75,7 @@ def guard(*, install, monitor=False):
         time.sleep(1)
 
 
-def serve():
+def serve(postgres=None):
     settings, policy = inputs()
     who = pwd.getpwnam('webos-guest-wire')
     front = pwd.getpwnam(settings['frontendUser'])
@@ -92,10 +92,19 @@ def serve():
     listener = inherited_listener(3, str(RUN / 'registered.sock'), front.pw_uid, front.pw_gid)
     os.close(3)
     secret = (Path(os.environ['CREDENTIALS_DIRECTORY']) / 'webos-registered-wire').read_text('ascii')
-    ledger = UsageLedger(DATA / 'usage.sqlite', 'registered', Permissions(CONFIG / 'permissions.sqlite'))
+    if postgres is None:
+        ledger = UsageLedger(DATA / 'usage.sqlite', 'registered', Permissions(CONFIG / 'permissions.sqlite'))
+    else:
+        from guest_service.usage_postgres import PostgresUsageLedger
+        ledger = PostgresUsageLedger(*postgres)
     issuer = settings['issuer']
     worker = WireWorker('registered', issuer['issuer'], policy, issuer, secret, usage=ledger)
     app = worker.app()
+    if postgres is not None:
+        async def close_ledger(_app):
+            ledger.close()
+
+        app.on_cleanup.append(close_ledger)
     app.middlewares.append(peer_middleware(front.pw_uid, front.pw_gid))
     web.run_app(app, sock=listener, access_log=None, print=None, shutdown_timeout=5)
 
@@ -107,5 +116,7 @@ if __name__ == '__main__':
         guard(install=False)
     elif sys.argv[1:] == ['serve']:
         serve()
+    elif len(sys.argv) == 4 and sys.argv[1] == 'serve-postgres':
+        serve(sys.argv[2:])
     else:
-        sys.exit('Expected guard, check or serve')
+        sys.exit('Expected guard, check, serve or serve-postgres DATABASE USER')
